@@ -140,7 +140,7 @@ export function createRuntimeHost(input, options, controller, dependencies = {})
     if (dependencies.preferenceFile) args.push('-PreferenceFile', dependencies.preferenceFile, '-PreferenceHash', preferenceHash);
     const child = startProcess('powershell.exe', args, { cwd: config.cwd, windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
     let resolveExit;
-    const active = { stopFile, finished: new Promise(resolve => { resolveExit = resolve; }), stopping: false };
+    const active = { stopFile, startedAt: Date.now(), finished: new Promise(resolve => { resolveExit = resolve; }), stopping: false };
     watcher = active;
     publish({ ...current, state: 'starting' });
     let output = '';
@@ -150,7 +150,7 @@ export function createRuntimeHost(input, options, controller, dependencies = {})
       let end;
       while ((end = output.indexOf('\n')) >= 0) {
         const line = output.slice(0, end).trim(); output = output.slice(end + 1);
-        if (line.startsWith('Watching original Claude')) { restartAttempts = 0; publish({ ...current, state: 'watching', automaticNextLaunch: true }); }
+        if (line.startsWith('Watching original Claude')) publish({ ...current, state: 'watching', automaticNextLaunch: true });
         else if (line.startsWith('{')) {
           try {
             const result = JSON.parse(line);
@@ -173,7 +173,14 @@ export function createRuntimeHost(input, options, controller, dependencies = {})
       // must not leave attemptedRevision set: reconcile() skips any revision it
       // has already attempted, so the watcher would never come back. Clearing
       // it makes the next poll cycle rebuild and start a fresh watcher.
-      const abnormal = !stopRequested && !active.stopping && state !== 'stopped';
+      // Only restart a watcher that died shortly after starting (a real startup
+      // failure), and stop after 3 consecutive attempts. A watcher that ran for
+      // a while before exiting did its job; restarting it would re-inject the
+      // whole UI on every restart, which users see as the interface flipping.
+      const ranMs = Date.now() - (active.startedAt || Date.now());
+      const quickFailure = ranMs < 60_000;
+      if (!quickFailure) restartAttempts = 0;
+      const abnormal = !stopRequested && !active.stopping && state !== 'stopped' && quickFailure && restartAttempts < 3;
       if (abnormal) { attemptedRevision = undefined; restartAttempts += 1; }
       if (stopRequested || !active.stopping) publish({ ...current, state: stopRequested ? 'stopped' : state, progress: undefined, exitCode, automaticNextLaunch: abnormal });
       resolveExit();
